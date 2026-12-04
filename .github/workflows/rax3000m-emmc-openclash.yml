@@ -1,4 +1,4 @@
-name: RAX3000M eMMC OpenClash candidate (no core)
+name: RAX3000M eMMC firmware
 
 on:
   workflow_dispatch:
@@ -6,8 +6,10 @@ on:
   push:
     branches:
       - codex/rax3000m-emmc-openclash
+      - codex/rax3000m-emmc-base
     paths:
       - .github/workflows/rax3000m-emmc-openclash.yml
+      - devices/rax3000m-emmc-base/**
       - devices/rax3000m-emmc-openclash/config
       - devices/rax3000m-emmc-openclash/sources.env
       - devices/rax3000m-emmc-openclash/patches/**
@@ -34,6 +36,7 @@ jobs:
     env:
       TZ: Asia/Shanghai
       BUILD_JOBS: '2'
+      RAX3000M_VARIANT: ${{ github.ref_name == 'codex/rax3000m-emmc-base' && 'base' || 'openclash' }}
     defaults:
       run:
         shell: bash
@@ -58,7 +61,7 @@ jobs:
             gettext git libncurses-dev libssl-dev python3 python3-setuptools \
             python3-pyelftools rsync swig unzip zlib1g-dev file wget curl \
             cmake ninja-build pkgconf libelf-dev libgmp-dev libmpc-dev \
-            libmpfr-dev device-tree-compiler patch xz-utils zstd ripgrep
+            libmpfr-dev device-tree-compiler patch xz-utils zstd ripgrep squashfs-tools
           df -h
 
       - name: Check validation regressions
@@ -78,7 +81,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: rax3000m-emmc-openclash-candidate-${{ github.run_id }}
+          name: rax3000m-emmc-${{ env.RAX3000M_VARIANT }}-candidate-${{ github.run_id }}
           path: ${{ env.ARTIFACT_ROOT }}/firmware/
           if-no-files-found: error
           retention-days: 30
@@ -103,6 +106,7 @@ jobs:
           firmware = Path(os.environ['ARTIFACT_ROOT']) / 'firmware'
           report = json.loads((firmware / 'artifact-check.json').read_text())
           sources = json.loads((firmware / 'sources.json').read_text())
+          base = report['variant'] == 'base'
           packages = json.loads((firmware / 'package-repository-check.json').read_text())
           lines = [
               '## 候选固件构建及镜像检查通过；尚未确认可刷写',
@@ -118,10 +122,11 @@ jobs:
               '| 允许上限 | profile 无固定 IMAGE_SIZE；实际 kernel/rootfs 分区容量待采集 |',
               f"| kernel / root 最低所需空间 | {report['tar']['kernel_bytes']} / {report['tar']['minimum_root_partition_bytes']} 字节；不代表足够可写空间 |",
               '| 当前 GPT / 分区可用空间 | 待用户只读信息，不按 eMMC 总容量推算 |',
-              f"| 实际安装包数 / OpenClash | {report['package_count']} / {report['openclash_version']} |",
+              f"| 实际安装包数 | {report['package_count']} |",
               f"| 实际 Linux 内核包及 ABI | `{report['kernel_package_version']}` |",
               f"| 同次构建签名 APK / 离线依赖检查 | {packages['package_count']} 个 / 通过；见 matching-packages 附件 |",
-              '| Mihomo / 默认代理 / 小闪存模式 | 未预装 / 停用 / 关闭 |',
+              ('| OpenClash / SQM / Mihomo | 未预装，已核对 BIN 内部 APK 数据库和文件列表 |'
+               if base else f"| OpenClash / Mihomo | {report['openclash_version']} / 内核未预装 |"),
               '| 当前系统预检查 / U-Boot兼容性 / 真机测试 | 待验证 |',
               '',
               '普通升级对象仅为 cmcc_rax3000m-emmc 的 sysupgrade.bin；不使用统一 profile 的 .itb，不刷 GPT、BL2、FIP/U-Boot。',
@@ -130,6 +135,8 @@ jobs:
               '| --- | --- |',
           ]
           for name in ('kwrt', 'openwrt', 'packages', 'luci', 'openclash'):
+              if name not in sources:
+                  continue
               lines.append(f"| {name} | `{sources[name]['commit']}` |")
           lines.extend(['', '<details><summary>最终软件包清单</summary>', '', '```text',
                         (firmware / 'packages.manifest').read_text().rstrip(), '```', '', '</details>', ''])
@@ -138,8 +145,10 @@ jobs:
           # Also expose the non-secret result in the public job annotations.
           record = {key: report[key] for key in (
               'image', 'sha256', 'image_size_bytes', 'build_image_limit_bytes', 'package_count',
-              'openclash_version', 'kernel_package_version', 'candidate_firmware', 'safe_to_flash_confirmed')}
-          record['commits'] = {name: sources[name]['commit'] for name in ('kwrt', 'openwrt', 'packages', 'luci', 'openclash')}
+              'variant', 'openclash_version', 'kernel_package_version', 'candidate_firmware', 'safe_to_flash_confirmed')}
+          record['commits'] = {name: sources[name]['commit'] for name in ('kwrt', 'openwrt', 'packages', 'luci', 'openclash') if name in sources}
+          if base:
+              record['bin_squashfs_verified'] = report['bin_squashfs_verified']
           record['signed_matching_packages'] = packages['package_count']
           notice = json.dumps(record, ensure_ascii=False).replace('%', '%25').replace('\n', '%0A').replace('\r', '%0D')
           print('::notice title=Verified candidate record::' + notice, flush=True)
@@ -149,7 +158,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: rax3000m-emmc-openclash-diagnostics-${{ github.run_id }}
+          name: rax3000m-emmc-${{ env.RAX3000M_VARIANT }}-diagnostics-${{ github.run_id }}
           path: ${{ env.ARTIFACT_ROOT }}/diagnostics/
           if-no-files-found: warn
           retention-days: 30

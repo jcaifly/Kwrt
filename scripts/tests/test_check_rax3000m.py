@@ -132,6 +132,19 @@ class PackageAndCoreChecks(unittest.TestCase):
         for name in ("luci-app-openclash", "luci-app-firewall", "luci-app-package-manager", "kmod-mt7915e"):
             self.assertFalse(check.unwanted(name), name)
 
+    def test_base_excludes_plugins_and_their_dependencies(self):
+        check.check_packages(check.REQUIRED, "base")
+        for name in ("luci-app-openclash", "luci-app-sqm", "sqm-scripts", "mihomo",
+                     "libruby3.4", "ruby-yaml", "kmod-tun", "kmod-nft-tproxy"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Excluded"):
+                check.check_packages(check.REQUIRED | {name}, "base")
+
+    def test_base_rejects_plugin_files(self):
+        check.check_base_paths(["etc/config/network", "usr/sbin/pppd"])
+        for path in ("etc/config/sqm", "etc/init.d/openclash", "usr/bin/mihomo"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Excluded"):
+                check.check_base_paths([path])
+
     def test_core_directory_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

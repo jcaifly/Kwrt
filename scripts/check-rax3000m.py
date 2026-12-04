@@ -10,9 +10,11 @@ import lzma
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tarfile
+import tempfile
 import zlib
 
 
@@ -24,7 +26,6 @@ ARCH = "aarch64_cortex-a53"
 ROOT_PARTSIZE = 448
 BUILD_LIMIT = None  # The existing Kwrt profile specifies no fixed IMAGE_SIZE.
 PROFILE_DIR = "devices/rax3000m-emmc-openclash"
-DEFAULTS = "etc/uci-defaults/zz-rax3000m-openclash"
 REQUIRED = {
     "apk-mbedtls", "base-files", "busybox", "dropbear", "netifd", "uci", "ubus", "logd",
     "fstools", "block-mount", "uboot-envtools", "e2fsprogs", "f2fsck", "mkf2fs", "losetup", "kmod-mmc", "kmod-fs-f2fs",
@@ -32,11 +33,14 @@ REQUIRED = {
     "odhcp6c", "odhcpd-ipv6only", "wpad-basic-mbedtls", "wifi-scripts",
     "kmod-mt7915e", "kmod-mt7981-firmware", "mt7981-wo-firmware", "kmod-usb3",
     "kmod-usb-storage", "kmod-fs-vfat",
-    "luci-light", "luci-ssl", "luci-base", "luci-compat", "luci-lib-ipkg",
+    "luci-light", "luci-ssl", "luci-base",
     "luci-app-firewall", "luci-app-package-manager", "luci-i18n-base-zh-cn",
     "luci-i18n-firewall-zh-cn", "luci-i18n-package-manager-zh-cn",
     "uhttpd", "uhttpd-mod-ubus", "rpcd", "px5g-mbedtls", "ca-certificates",
-    "luci-app-openclash", "bash", "curl", "ca-bundle", "ip-full", "ruby",
+    "ca-bundle",
+}
+OPENCLASH_PACKAGES = {
+    "luci-compat", "luci-lib-ipkg", "luci-app-openclash", "bash", "curl", "ip-full", "ruby",
     "ruby-yaml", "kmod-tun", "unzip", "kmod-inet-diag", "kmod-nft-tproxy",
     "kmod-nft-socket",
 }
@@ -149,22 +153,32 @@ def dependency_names(value, config):
             yield match[0]
 
 
-def unwanted(name):
-    if name in {"luci-app-openclash", "luci-app-firewall", "luci-app-package-manager"}:
+def unwanted(name, variant="openclash"):
+    if name in {"luci-app-firewall", "luci-app-package-manager"}:
         return False
+    if name == "luci-app-openclash" and variant == "openclash":
+        return False
+    if variant == "base" and (name in OPENCLASH_PACKAGES or
+                              name.startswith(("ruby-", "libruby", "sqm-")) or name == "sqm"):
+        return True
     return name.startswith("luci-app-") or bool(re.search(
         r"mihomo|clash|sing-box|xray|v2ray|docker|^containerd$|^runc$|nlbwmon|"
         r"^ttyd$|^btop$|turboacc|smartdns|mosdns|adguard", name, re.I))
 
 
-def check_packages(names):
-    require(REQUIRED <= names, f"Missing base services, drivers or dependencies: {sorted(REQUIRED - names)}")
+def required_packages(variant):
+    return REQUIRED | OPENCLASH_PACKAGES if variant == "openclash" else REQUIRED
+
+
+def check_packages(names, variant="openclash"):
+    missing = required_packages(variant) - names
+    require(not missing, f"Missing base services, drivers or dependencies: {sorted(missing)}")
     require(not (CONFLICTING & names), f"Conflicting packages: {sorted(CONFLICTING & names)}")
-    forbidden = sorted(name for name in names if unwanted(name))
+    forbidden = sorted(name for name in names if unwanted(name, variant))
     require(not forbidden, f"Excluded applications or proxy cores: {forbidden}")
 
 
-def check_config(tree):
+def check_config(tree, variant="openclash"):
     config = read_config(tree / ".config")
     for symbol in {"TARGET_mediatek", "TARGET_mediatek_filogic", PROFILE,
                    "TARGET_ROOTFS_SQUASHFS", "IPV6", "LUCI_LANG_zh_Hans",
@@ -188,10 +202,10 @@ def check_config(tree):
             "Unexpected distribution repository")
     records = package_records(tree / "tmp/.packageinfo")
     names = {name for name in records if config.get(f"PACKAGE_{name}") == "y"}
-    check_packages(names)
+    check_packages(names, variant)
     build_names = {key.removeprefix("PACKAGE_") for key, value in config.items()
                    if key.startswith("PACKAGE_") and value in ("y", "m")}
-    require(not any(unwanted(name) for name in build_names), "Excluded application/core selected for build")
+    require(not any(unwanted(name, variant) for name in build_names), "Excluded application/core selected for build")
     modules = {name for name in records if config.get(f"PACKAGE_{name}") == "m"}
     require(not modules, f"Unnecessary standalone packages: {sorted(modules)}")
     providers = set(names)
@@ -219,6 +233,9 @@ def check_config(tree):
         require(value in overlay, f"Official eMMC/calibration support lost {value}")
     for label in ("lan1", "lan2", "lan3"):
         require(f'label = "{label}";' in dts, f"Missing LAN port {label}")
+    if variant == "base":
+        for node in ("wifi", "xhci"):
+            require(re.search(rf'&{node}\s*\{{[^}}]*status = "okay";', dts), f"Disabled hardware: {node}")
     legacy = re.search(r"^define Device/cmcc_rax3000m-emmc\n(.*?)^endef", device_mk, re.M | re.S)
     require(legacy is not None and "sysupgrade-tar | append-metadata" in legacy[1] and
             "IMAGE_SIZE" not in legacy[1] and "ARTIFACTS" not in legacy[1], "Wrong Kwrt eMMC image recipe")
@@ -236,8 +253,8 @@ def check_config(tree):
         "architecture": ARCH, "build_image_limit_bytes": BUILD_LIMIT,
         "actual_router_partition_limit_bytes": None, "partition_compatibility": "pending router evidence",
         "firewall": "firewall4/nftables", "dns": "dnsmasq-full with DHCP/DHCPv6/DNSSEC/nftset",
-        "dependency_edges_checked": checked, "openclash_dependencies": records["luci-app-openclash"],
-        "selected_packages": sorted(names), "required_packages": sorted(REQUIRED),
+        "dependency_edges_checked": checked, "variant": variant,
+        "selected_packages": sorted(names), "required_packages": sorted(required_packages(variant)),
         "builtin_drivers": sorted(BUILTIN_DRIVERS), "core_packages": [],
         "config_sha256": digest(tree / ".config"), "hardware_validation": "not performed",
     }
@@ -274,17 +291,25 @@ def check_core_files(root):
     return elf_count
 
 
-def provenance(repo, build):
+def provenance(repo, build, variant="openclash"):
     lock = pins(repo)
     result = {"kwrt": {"commit": command("git", "-C", str(repo), "rev-parse", "HEAD"),
                        "origin": command("git", "-C", str(repo), "remote", "get-url", "origin"),
                        "uncommitted_changes": bool(command("git", "-C", str(repo), "status", "--porcelain"))}}
-    for name, location, prefix in (
+    sources = [
         ("openwrt", build / "openwrt", "OPENWRT"),
         ("packages", build / "openwrt/feeds/packages", "PACKAGES"),
         ("luci", build / "openwrt/feeds/luci", "LUCI"),
-        ("openclash", build / "openclash-feed", "OPENCLASH"),
-    ):
+    ]
+    if variant == "openclash":
+        sources.append(("openclash", build / "openclash-feed", "OPENCLASH"))
+    else:
+        require(not (build / "openclash-feed").exists(), "Unexpected third-party feed checkout")
+        feeds = (build / "openwrt/feeds.conf").read_text().splitlines()
+        require(feeds == [f"src-git {name} {lock[f'{prefix}_URL']}^{lock[f'{prefix}_COMMIT']}"
+                          for name, _, prefix in sources if name != "openwrt"],
+                "Unexpected base firmware feed configuration")
+    for name, location, prefix in sources:
         commit = command("git", "-C", str(location), "rev-parse", "HEAD")
         require(commit == lock[f"{prefix}_COMMIT"], f"{name} differs from pinned commit")
         result[name] = {"url": lock[f"{prefix}_URL"], "commit": commit}
@@ -296,6 +321,17 @@ def provenance(repo, build):
     release_feeds = (build / "openwrt/feeds.conf.default").read_text()
     require(lock["PACKAGES_COMMIT"] in release_feeds and lock["LUCI_COMMIT"] in release_feeds,
             "Feeds do not match the official stable release")
+    result["openwrt"].update({"tag": lock["OPENWRT_TAG"], "version": lock["OPENWRT_VERSION"],
+                            "device_patch_sha256": digest(repo / PROFILE_DIR / "patches/kwrt-emmc-layout.patch"),
+                            "apk_signing_patch_sha256": digest(repo / PROFILE_DIR / "patches/apk-package-signing.patch")})
+    result["workflow"] = {"run_id": os.getenv("GITHUB_RUN_ID"), "ref": os.getenv("GITHUB_REF")}
+    result["variant"] = variant
+    if variant == "openclash":
+        result["openclash"].update(check_openclash_source(repo, build, lock))
+    return result
+
+
+def check_openclash_source(repo, build, lock):
     package = build / "openclash-feed/luci-app-openclash"
     makefile = (package / "Makefile").read_text()
     for field in ("VERSION", "RELEASE"):
@@ -328,19 +364,14 @@ def provenance(repo, build):
             "option small_flash_memory '0'" in (root / "etc/config/openclash").read_text(),
             "Plugin service or small-flash defaults changed")
     require(not list((root / "etc/openclash/config").glob("*")), "Preconfigured proxy nodes/subscription")
-    result["openwrt"].update({"tag": lock["OPENWRT_TAG"], "version": lock["OPENWRT_VERSION"],
-                            "device_patch_sha256": digest(repo / PROFILE_DIR / "patches/kwrt-emmc-layout.patch"),
-                            "apk_signing_patch_sha256": digest(repo / PROFILE_DIR / "patches/apk-package-signing.patch")})
-    result["openclash"].update({
+    return {
         "version": f"{lock['OPENCLASH_VERSION']}-{lock['OPENCLASH_RELEASE']}",
         "apk_version": package_records(build / "openwrt/tmp/.packageinfo")["luci-app-openclash"]["Version"],
         "upstream_tag": lock["OPENCLASH_UPSTREAM_TAG"], "upstream_commit": lock["OPENCLASH_UPSTREAM_COMMIT"],
         "core_included": False, "feed_blobs_fetched_outside_plugin": [],
         "host_dependency_patch_sha256": digest(repo / PROFILE_DIR / "patches/openclash-host-build.patch"),
         "apk_verification_patch_sha256": digest(repo / PROFILE_DIR / "patches/openclash-apk-verification.patch"),
-    })
-    result["workflow"] = {"run_id": os.getenv("GITHUB_RUN_ID"), "ref": os.getenv("GITHUB_REF")}
-    return result
+    }
 
 
 def parse_fdt(data):
@@ -560,25 +591,37 @@ def check_apk_sources(root):
     return {"software_repositories": sources, "active_software_repositories": active}
 
 
-def check_rootfs(root, versions):
+def check_rootfs(root, versions, variant="openclash"):
     records = installed_records(root)
     require({p: v["V"] for p, v in records.items()} == versions, "APK database and final manifest differ")
-    check_packages(set(records))
+    check_packages(set(records), variant)
     elf_count = check_core_files(root)
-    config = (root / "etc/config/openclash").read_text()
-    require("option enable '0'" in config and "option small_flash_memory '0'" in config, "Unsafe proxy defaults")
-    require(not list((root / "etc/openclash/config").glob("*")), "Bundled subscription/proxy configuration")
-    startup = (root / DEFAULTS).read_text()
-    for value in ("/etc/init.d/openclash disable", "set openclash.config.enable='0'",
-                  "set openclash.config.small_flash_memory='0'", "flow_offloading='0'", "flow_offloading_hw='0'",
-                  "anon_mount='0'", "anon_swap='0'", "auto_mount='0'", "auto_swap='0'"):
+    defaults = f"etc/uci-defaults/zz-rax3000m-{variant}"
+    startup = (root / defaults).read_text()
+    settings = ["flow_offloading='0'", "flow_offloading_hw='0'",
+                "anon_mount='0'", "anon_swap='0'", "auto_mount='0'", "auto_swap='0'"]
+    translations = ["base", "firewall", "package-manager"]
+    modules = ["mt7915e.ko", "usb-storage.ko", "vfat.ko"]
+    if variant == "openclash":
+        config = (root / "etc/config/openclash").read_text()
+        require("option enable '0'" in config and "option small_flash_memory '0'" in config, "Unsafe proxy defaults")
+        require(not list((root / "etc/openclash/config").glob("*")), "Bundled subscription/proxy configuration")
+        settings.extend(("/etc/init.d/openclash disable", "set openclash.config.enable='0'",
+                         "set openclash.config.small_flash_memory='0'"))
+        translations.append("openclash")
+        modules.extend(("tun.ko", "nft_tproxy.ko", "nft_socket.ko"))
+    else:
+        check_base_paths(str(path.relative_to(root)) for path in root.rglob("*"))
+    for value in settings:
         require(value in startup, f"Missing safe default: {value}")
     require(not re.search(r"\b(wget|curl|sgdisk|sfdisk|parted|fw_setenv)\b|openclash_core\.sh", startup),
             "Unexpected downloader, partition or bootloader operation in defaults")
-    require(os.access(root / DEFAULTS, os.X_OK), "Defaults script is not executable")
-    for name in ("base.zh-cn.lmo", "firewall.zh-cn.lmo", "package-manager.zh-cn.lmo", "openclash.zh-cn.lmo"):
-        require((root / "usr/lib/lua/luci/i18n" / name).stat().st_size > 0, f"Missing Chinese translation: {name}")
-    for module in ("mt7915e.ko", "tun.ko", "nft_tproxy.ko", "nft_socket.ko", "usb-storage.ko", "vfat.ko"):
+    require(os.access(root / defaults, os.X_OK), "Defaults script is not executable")
+    for name in translations:
+        translation = f"{name}.zh-cn.lmo"
+        require((root / "usr/lib/lua/luci/i18n" / translation).stat().st_size > 0,
+                f"Missing Chinese translation: {translation}")
+    for module in modules:
         require(any((root / "lib/modules").rglob(module)), f"Missing kernel module: {module}")
     require((root / "sbin/block").is_file(), "Missing basic USB/block-device management tool")
     kernel = records["kernel"]["V"]
@@ -598,8 +641,45 @@ def check_rootfs(root, versions):
             "official_remote_kmod_abi": "not established; use packages built for this exact kernel ABI"}
 
 
-def check_artifact(tree):
-    check_config(tree)
+def check_base_paths(paths):
+    excluded = re.compile(r"(?:^|/)[^/]*(?:openclash|mihomo|clash_meta|sqm)[^/]*(?:/|$)", re.I)
+    found = sorted(path for path in paths if excluded.search(path))
+    require(not found, f"Excluded software files: {found[:10]}")
+
+
+def check_embedded_rootfs(image, versions, root):
+    # Read directly from the BIN so staging drift or stale build products cannot pass.
+    with tarfile.open(image, mode="r:") as archive, tempfile.TemporaryDirectory() as directory:
+        squashfs = Path(directory) / "root.squashfs"
+        with archive.extractfile(f"sysupgrade-{DEVICE}/root") as source, squashfs.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        verified_files = (
+            "lib/apk/db/installed", "etc/board.d/02_network",
+            "etc/uci-defaults/zz-rax3000m-base", "usr/lib/lua/luci/i18n/base.zh-cn.lmo",
+            "usr/lib/lua/luci/i18n/firewall.zh-cn.lmo",
+            "usr/lib/lua/luci/i18n/package-manager.zh-cn.lmo",
+        )
+        for name in verified_files:
+            payload = subprocess.check_output(["unsquashfs", "-cat", str(squashfs), name])
+            require(payload == (root / name).read_bytes(), f"File inside BIN differs from verified rootfs: {name}")
+        board_setup = (root / "etc/board.d/02_network").read_text()
+        case = re.search(r"cmcc,rax3000m-emmc\|[^)]*\)([^;]+);;", board_setup)
+        require(case and 'ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" eth1' in case[1],
+                "RAX3000M eMMC must retain three LAN ports and eth1 WAN")
+        listed = command("unsquashfs", "-ls", str(squashfs))
+        entries = {line.removeprefix("squashfs-root/") for line in listed.splitlines()
+                   if line.startswith("squashfs-root/")}
+        require(set(verified_files) <= entries, "Incomplete BIN SquashFS listing")
+        for module in ("mt7915e.ko", "usb-storage.ko", "vfat.ko"):
+            require(any(entry.startswith("lib/modules/") and entry.endswith("/" + module) for entry in entries),
+                    f"Missing kernel module inside BIN: {module}")
+        check_base_paths(entries)
+    return {"bin_squashfs_verified": True, "bin_apk_packages_verified": len(versions),
+            "lan_ports": ["lan1", "lan2", "lan3"], "wan_interface": "eth1"}
+
+
+def check_artifact(tree, variant="openclash"):
+    check_config(tree, variant)
     target = tree / "bin/targets/mediatek/filogic"
     images = [p for p in tree.glob("bin/targets/**/*sysupgrade*") if p.is_file() and not p.name.endswith(".json")]
     require(len(images) == 1 and images[0].parent == target and
@@ -626,11 +706,14 @@ def check_artifact(tree):
     manifests = list(target.glob("*.manifest"))
     require(len(manifests) == 1, "Expected one final manifest")
     versions = dict(line.split(" - ", 1) for line in manifests[0].read_text().splitlines() if line)
-    require(versions["luci-app-openclash"] == package_records(tree / "tmp/.packageinfo")["luci-app-openclash"]["Version"],
-            "OpenClash package version differs")
+    if variant == "openclash":
+        require(versions["luci-app-openclash"] == package_records(tree / "tmp/.packageinfo")["luci-app-openclash"]["Version"],
+                "OpenClash package version differs")
     roots = list(tree.glob("build_dir/target-*/root-mediatek"))
     require(len(roots) == 1, f"Expected one final rootfs in build_dir: {roots}")
-    root_report = check_rootfs(roots[0], versions)
+    root_report = check_rootfs(roots[0], versions, variant)
+    if variant == "base":
+        root_report.update(check_embedded_rootfs(image, versions, roots[0]))
     kernels = list(tree.glob("build_dir/target-*/linux-mediatek_filogic/linux-*/.config"))
     require(len(kernels) == 1, "Missing actual kernel configuration")
     kernel_config = read_config(kernels[0])
@@ -643,7 +726,7 @@ def check_artifact(tree):
         "size_note": "The existing eMMC profile has no fixed IMAGE_SIZE. Actual kernel/rootfs GPT capacities and usable overlay are pending; the image is not cleared for flashing.",
         "tar": tar, "embedded_metadata": metadata, "package_count": len(versions), **root_report,
         "rootfs_path": str(roots[0].relative_to(tree)), "kernel_config_path": str(kernels[0].relative_to(tree)),
-        "openclash_version": versions["luci-app-openclash"], "core_files": [],
+        "variant": variant, "openclash_version": versions.get("luci-app-openclash"), "core_files": [],
         "default_service_enabled": False, "small_flash_memory": False,
         "candidate_firmware": True, "safe_to_flash_confirmed": False,
         "router_precheck": "not performed", "boot_partition_compatibility": "pending router evidence",
@@ -654,6 +737,7 @@ def check_artifact(tree):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", choices=("base", "openclash"), default="openclash")
     parser.add_argument("mode", choices=("config", "artifact", "provenance"))
     parser.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
@@ -661,10 +745,10 @@ def main():
     try:
         if args.mode == "provenance":
             require(len(args.paths) == 3, "provenance requires REPO BUILD_ROOT OUTPUT")
-            result = provenance(*args.paths[:2])
+            result = provenance(*args.paths[:2], variant=args.variant)
         else:
             require(len(args.paths) == 2, "config/artifact requires OPENWRT_DIR OUTPUT")
-            result = (check_config if args.mode == "config" else check_artifact)(args.paths[0])
+            result = (check_config if args.mode == "config" else check_artifact)(args.paths[0], variant=args.variant)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         print(f"{args.mode}: passed; report: {output}")

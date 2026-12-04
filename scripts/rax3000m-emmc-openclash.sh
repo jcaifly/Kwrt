@@ -2,10 +2,16 @@
 set -euo pipefail
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-profile_dir="$repo_dir/devices/rax3000m-emmc-openclash"
+variant=${RAX3000M_VARIANT:-openclash}
+case "$variant" in
+    openclash|base) ;;
+    *) printf 'Unknown RAX3000M variant: %s\n' "$variant" >&2; exit 2 ;;
+esac
+profile_dir="$repo_dir/devices/rax3000m-emmc-$variant"
+source_dir="$repo_dir/devices/rax3000m-emmc-openclash"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../devices/rax3000m-emmc-openclash/sources.env
-source "$profile_dir/sources.env"
+source "$source_dir/sources.env"
 mode=${1:?Usage: rax3000m-emmc-openclash.sh prepare|build|collect BUILD_ROOT ARTIFACT_ROOT}
 build_root=${2:?BUILD_ROOT required}
 artifact_root=${3:?ARTIFACT_ROOT required}
@@ -26,9 +32,9 @@ preserve_diagnostics() {
     trap - EXIT
     set +e
     printf '%s\n' "$result" > "$diagnostics/$mode.exit-code"
-    cp "$profile_dir/sources.env" "$diagnostics/source-pins.env"
-    cp "$profile_dir/patches/kwrt-emmc-layout.patch" "$diagnostics/"
-    cp "$profile_dir/patches/apk-package-signing.patch" "$diagnostics/"
+    cp "$source_dir/sources.env" "$diagnostics/source-pins.env"
+    cp "$source_dir/patches/kwrt-emmc-layout.patch" "$diagnostics/"
+    cp "$source_dir/patches/apk-package-signing.patch" "$diagnostics/"
     [[ ! -f "$tree/.config" ]] || cp "$tree/.config" "$diagnostics/final.config"
     [[ ! -d "$tree/logs" ]] || tar -czf "$diagnostics/openwrt-logs.tar.gz" -C "$tree" logs
     if [[ -d "$tree/target/linux/mediatek" ]]; then
@@ -80,16 +86,16 @@ clone_exact() {
 }
 
 check_config() {
-    python3 "$repo_dir/scripts/check-rax3000m.py" config "$tree" "$diagnostics/config-check.json"
+    python3 "$repo_dir/scripts/check-rax3000m.py" --variant "$variant" config "$tree" "$diagnostics/config-check.json"
     cp "$tree/.config" "$diagnostics/final.config"
     (cd "$tree" && ./scripts/diffconfig.sh) > "$diagnostics/diff.config"
-    python3 "$repo_dir/scripts/check-rax3000m.py" provenance \
+    python3 "$repo_dir/scripts/check-rax3000m.py" --variant "$variant" provenance \
         "$repo_dir" "$build_root" "$diagnostics/sources.json"
 }
 
 collect() {
     check_config
-    python3 "$repo_dir/scripts/check-rax3000m.py" artifact "$tree" "$diagnostics/artifact-check.json"
+    python3 "$repo_dir/scripts/check-rax3000m.py" --variant "$variant" artifact "$tree" "$diagnostics/artifact-check.json"
     [[ ! -e "$artifact_root/firmware" ]] || {
         printf 'Refusing to mix firmware with previous artifacts; use a new ARTIFACT_ROOT.\n' >&2
         return 1
@@ -98,7 +104,8 @@ collect() {
     python3 -B "$repo_dir/scripts/collect-rax3000m-packages.py" "$tree" \
         "$diagnostics/artifact-check.json" "$artifact_root/matching-packages" \
         "$diagnostics/package-repository-check.json"
-    cp "$profile_dir/PACKAGES.md" "$artifact_root/matching-packages/README.md"
+    sed 's/luci-app-openclash=0.48.002-r9/ca-bundle/' "$source_dir/PACKAGES.md" \
+        > "$artifact_root/matching-packages/README.md"
     local target_dir="$tree/bin/targets/mediatek/filogic"
     # Only the native kernel/rootfs TAR image; no GPT or bootloader artifacts.
     cp "$target_dir/"*cmcc_rax3000m-emmc-squashfs-sysupgrade.bin "$artifact_root/firmware/"
@@ -110,9 +117,12 @@ collect() {
         "$artifact_root/firmware/"
     cp "$tree"/build_dir/target-*/linux-mediatek_filogic/linux-*/.config \
         "$artifact_root/firmware/kernel.config"
-    cp "$profile_dir/README.md" "$profile_dir/UPGRADE.md" "$profile_dir/VALIDATION.md" \
-        "$profile_dir/VENDOR-FIRMWARE.md" "$profile_dir/PACKAGES.md" \
-        "$profile_dir/collect-device-info.sh" "$artifact_root/firmware/"
+    cp "$profile_dir/README.md" "$source_dir/UPGRADE.md" \
+        "$source_dir/collect-device-info.sh" "$artifact_root/firmware/"
+    cp "$artifact_root/matching-packages/README.md" "$artifact_root/firmware/PACKAGES.md"
+    if [[ "$variant" == openclash ]]; then
+        cp "$source_dir/VENDOR-FIRMWARE.md" "$artifact_root/firmware/"
+    fi
     python3 - "$artifact_root/firmware" "$mode" <<'PY'
 import json
 from pathlib import Path
@@ -123,7 +133,7 @@ report = json.loads((folder / 'artifact-check.json').read_text())
 sources = json.loads((folder / 'sources.json').read_text())
 lines = [
     '# 本次候选固件验证', '',
-    '候选固件；尚未确认可刷写。真机及代理运行均未验证。', '',
+    '真机启动、网络功能及长期稳定性待验证。', '',
     '| 项目 | 实际结果 |', '| --- | --- |',
     f"| 完整编译 | {'本次 build 命令成功' if sys.argv[2] == 'build' else 'collect 模式，请结合对应编译日志判断'} |",
     '| 配置 / 来源 / 镜像文件检查 | 通过 |',
@@ -133,13 +143,15 @@ lines = [
     '| 允许上限 | 该独立 eMMC profile 无固定 IMAGE_SIZE；实际 kernel/rootfs 分区容量待采集 |',
     f"| kernel / root 最低所需空间 | {report['tar']['kernel_bytes']} / {report['tar']['minimum_root_partition_bytes']} 字节；后者仅含初始化标记，不代表足够可写空间 |",
     '| 实机 GPT / U-Boot / sysupgrade -T / 硬件和长期运行 | 待验证 |',
-    f"| 最终安装包数 / OpenClash | {report['package_count']} / {report['openclash_version']} |",
+    f"| 最终安装包数 | {report['package_count']} |",
     f"| Linux 内核包 / ABI | `{report['kernel_package_version']}` |",
     '| 同次构建软件包仓库 | 每个 APK 及索引签名、镜像包身份、架构、内核 ABI、离线依赖求解均通过 |',
-    '| Mihomo / 默认代理 / 小闪存模式 | 未预装 / 停用 / 关闭 |', '',
+    f"| 固件变体 | {report['variant']} |", '',
     '| 来源 | 实际提交 |', '| --- | --- |',
 ]
 for name in ('kwrt', 'openwrt', 'packages', 'luci', 'openclash'):
+    if name not in sources:
+        continue
     lines.append(f"| {name} | `{sources[name]['commit']}` |")
 lines.extend(['', '包清单、源码及详细检查见同包 JSON/config/manifest。',
               '升级前读取 UPGRADE.md。仅 cmcc_rax3000m-emmc 的 sysupgrade.bin 是候选普通升级对象；不刷 GPT、BL2、FIP。',
@@ -153,38 +165,43 @@ PY
 case "$mode" in
     prepare)
         clone_exact "$OPENWRT_URL" "$OPENWRT_COMMIT" "$tree"
-        git -C "$tree" apply --check --index --unidiff-zero "$profile_dir/patches/apk-package-signing.patch"
-        git -C "$tree" apply --index --unidiff-zero "$profile_dir/patches/apk-package-signing.patch"
-        git -C "$tree" apply --check --index --unidiff-zero "$profile_dir/patches/kwrt-emmc-layout.patch"
-        git -C "$tree" apply --index --unidiff-zero "$profile_dir/patches/kwrt-emmc-layout.patch"
-        [[ ! -e "$openclash_feed" ]]
-        git init -q "$openclash_feed"
-        git -C "$openclash_feed" remote add origin "$OPENCLASH_URL"
-        git -C "$openclash_feed" config remote.origin.promisor true
-        git -C "$openclash_feed" config remote.origin.partialclonefilter blob:none
-        git -C "$openclash_feed" sparse-checkout init --no-cone
-        git -C "$openclash_feed" sparse-checkout set --no-cone /luci-app-openclash/
-        git -C "$openclash_feed" fetch --depth=1 --filter=blob:none origin "$OPENCLASH_COMMIT" \
-            2>&1 | tee "$diagnostics/openclash-fetch.log"
-        if rg -q 'filtering not recognized|does not support filter' "$diagnostics/openclash-fetch.log"; then
-            printf 'Partial clone is required; refusing to download other feed packages or cores.\n' >&2
-            exit 1
+        git -C "$tree" apply --check --index --unidiff-zero "$source_dir/patches/apk-package-signing.patch"
+        git -C "$tree" apply --index --unidiff-zero "$source_dir/patches/apk-package-signing.patch"
+        git -C "$tree" apply --check --index --unidiff-zero "$source_dir/patches/kwrt-emmc-layout.patch"
+        git -C "$tree" apply --index --unidiff-zero "$source_dir/patches/kwrt-emmc-layout.patch"
+        if [[ "$variant" == openclash ]]; then
+            [[ ! -e "$openclash_feed" ]]
+            git init -q "$openclash_feed"
+            git -C "$openclash_feed" remote add origin "$OPENCLASH_URL"
+            git -C "$openclash_feed" config remote.origin.promisor true
+            git -C "$openclash_feed" config remote.origin.partialclonefilter blob:none
+            git -C "$openclash_feed" sparse-checkout init --no-cone
+            git -C "$openclash_feed" sparse-checkout set --no-cone /luci-app-openclash/
+            git -C "$openclash_feed" fetch --depth=1 --filter=blob:none origin "$OPENCLASH_COMMIT" \
+                2>&1 | tee "$diagnostics/openclash-fetch.log"
+            if rg -q 'filtering not recognized|does not support filter' "$diagnostics/openclash-fetch.log"; then
+                printf 'Partial clone is required; refusing to download other feed packages or cores.\n' >&2
+                exit 1
+            fi
+            git -C "$openclash_feed" checkout --detach FETCH_HEAD
+            [[ $(git -C "$openclash_feed" rev-parse HEAD) == "$OPENCLASH_COMMIT" ]]
+            patch --batch --fuzz=0 -p1 -d "$openclash_feed" < "$source_dir/patches/openclash-host-build.patch"
+            patch --batch --fuzz=0 -p1 -d "$openclash_feed" < "$source_dir/patches/openclash-apk-verification.patch"
         fi
-        git -C "$openclash_feed" checkout --detach FETCH_HEAD
-        [[ $(git -C "$openclash_feed" rev-parse HEAD) == "$OPENCLASH_COMMIT" ]]
-        patch --batch --fuzz=0 -p1 -d "$openclash_feed" < "$profile_dir/patches/openclash-host-build.patch"
-        patch --batch --fuzz=0 -p1 -d "$openclash_feed" < "$profile_dir/patches/openclash-apk-verification.patch"
         cat > "$tree/feeds.conf" <<EOF
 src-git packages $PACKAGES_URL^$PACKAGES_COMMIT
 src-git luci $LUCI_URL^$LUCI_COMMIT
-src-link openclash $openclash_feed
 EOF
+        feed_packages=(luci-light luci-ssl luci-app-package-manager)
+        if [[ "$variant" == openclash ]]; then
+            printf 'src-link openclash %s\n' "$openclash_feed" >> "$tree/feeds.conf"
+            feed_packages+=(luci-compat luci-lib-ipkg luci-app-openclash)
+        fi
         cp "$profile_dir/config" "$tree/.config"
         cp -a "$profile_dir/files" "$tree/files"
-        chmod 0755 "$tree/files/etc/uci-defaults/zz-rax3000m-openclash"
+        chmod 0755 "$tree/files/etc/uci-defaults/zz-rax3000m-$variant"
         (cd "$tree" && ./scripts/feeds update -a)
-        (cd "$tree" && ./scripts/feeds install \
-            luci-light luci-ssl luci-compat luci-lib-ipkg luci-app-package-manager luci-app-openclash)
+        (cd "$tree" && ./scripts/feeds install "${feed_packages[@]}")
         [[ $(git -C "$tree/feeds/packages" rev-parse HEAD) == "$PACKAGES_COMMIT" ]]
         [[ $(git -C "$tree/feeds/luci" rev-parse HEAD) == "$LUCI_COMMIT" ]]
         cp "$profile_dir/config" "$tree/.config"
